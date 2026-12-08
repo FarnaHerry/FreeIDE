@@ -586,7 +586,7 @@ View SettingsAppearance() {
       Text(std::move(current_language), TextRole::Label).With(Grow()),
       Image(app::images::chevron_down).Tint(theme.colors.on_surface_variant)
           .With(Frame{.width = 16.0F, .height = 16.0F}, Semantics{.hidden = true}),
-  }.With(Frame{.height = 36.0F, .min_width = 160.0F},
+  }.With(Frame{.width = 180.0F, .height = 36.0F},
          Padding(EdgeInsets::Symmetric(12.0F, 6.0F)), Spacing(8.0F),
          CrossAlign(CrossAxisAlignment::Center),
          Background(theme.colors.surface_container),
@@ -611,7 +611,7 @@ View SettingsAppearance() {
      language_menu.Show(language_anchor, std::move(entries));
    });
   return Column{
-    Row{SectionLabel(l10n::ui_language, theme).With(Grow()), std::move(language_dropdown)}
+    Row{SectionLabel(l10n::ui_language, theme), Row{}.With(Grow()), std::move(language_dropdown)}
         .With(Spacing(12.0F), CrossAlign(CrossAxisAlignment::Center)),
     Divider(),
     Row{SectionLabel(l10n::ui_font_scale, theme).With(Grow()),
