@@ -3,10 +3,21 @@
 #include "freeide_contract_identity.h"
 #include <huxerui/view.h>
 
+#include <functional>
+#include <memory>
+
 namespace freeide::plugins {
 
 /// The preferred side of the FreeIDE workbench.
 enum class SidePanelSide { Left, Right, Bottom };
+
+/// Host callbacks provided to mounted side-panel plugins via UseEnvironment<SidePanelHost>().
+struct SidePanelHost {
+  std::shared_ptr<const std::function<void()>> close;
+
+  static SidePanelHost Default() { return {}; }
+  bool operator==(const SidePanelHost& other) const { return close == other.close; }
+};
 
 class SidePanel {
 public:

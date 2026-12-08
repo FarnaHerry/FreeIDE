@@ -202,6 +202,7 @@ View ActiveTerminalView(ProjectContext project) {
   const Labels labels{UseEnvironment<Locale>().LanguageTag().starts_with("zh")};
   const auto tasks = UseTaskScope();
   const auto app_tasks = UseApplicationTaskScope();
+  const auto host = UseEnvironment<freeide::plugins::SidePanelHost>();
   const auto focus = UseViewHandle();
   const auto tabs = UseState(TerminalTabsState{});
   const auto cwd = ResolveWorkingDirectory(project);
@@ -236,19 +237,23 @@ View ActiveTerminalView(ProjectContext project) {
     StartTabSession(id, tabs, tasks, app_tasks, focus, cwd);
   };
 
-  const auto close_tab = [tabs, app_tasks](TabId id) {
+  const auto close_tab = [tabs, app_tasks, host](TabId id) {
     std::optional<TerminalSession> removed;
+    bool closed_last = false;
     tabs.Update([&](TerminalTabsState& state) {
       const auto it = std::ranges::find(state.tabs, id, &TerminalTab::id);
       if (it == state.tabs.end()) return;
       removed = std::move(it->session);
       const auto next_it = state.tabs.erase(it);
-      if (state.active == id) {
-        if (state.tabs.empty()) state.active.reset();
-        else state.active = next_it == state.tabs.end() ? state.tabs.back().id : next_it->id;
+      if (state.tabs.empty()) {
+        state.active.reset();
+        closed_last = true;
+      } else if (state.active == id) {
+        state.active = next_it == state.tabs.end() ? state.tabs.back().id : next_it->id;
       }
     });
     if (removed) CloseSession(std::move(*removed), app_tasks);
+    if (closed_last && host.close && *host.close) (*host.close)();
   };
 
   Lifecycle([add_tab, tabs, app_tasks] {
