@@ -48,6 +48,6 @@ add_custom_target(freeide-terminal-notices
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${FREEIDE_PLUGIN_SDK}/LICENSE-Lib-PluginKit.txt"
         "${package_directory}/LICENSE-Lib-PluginKit.txt"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${huxerui_terminal_SOURCE_DIR}/LICENSE"
-        "${package_directory}/LICENSE-Lib-Terminal.txt"
+        "${package_directory}/LICENSE.txt"
     VERBATIM)
 add_dependencies(freeide-terminal-package freeide-terminal-notices)
