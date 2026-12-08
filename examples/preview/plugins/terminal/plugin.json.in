@@ -8,7 +8,7 @@
   "extensions": [
     {
       "point": "freeide.side-panels",
-      "metadata": {"id": "terminal", "title": "Terminal", "side": "right", "icon": "code"}
+      "metadata": {"id": "terminal", "title": "Terminal", "side": "bottom", "icon": "code"}
     }
   ]
 }

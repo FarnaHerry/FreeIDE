@@ -296,6 +296,7 @@ struct CloseRequest {
 };
 
 constexpr float default_sidebar_width = 260.0F;
+constexpr float default_bottom_panel_height = 240.0F;
 
 struct PaneSizes {
   Frame sidebar{.width = default_sidebar_width, .min_width = 180.0F, .max_width = 420.0F};
@@ -304,6 +305,10 @@ struct PaneSizes {
   Grow right_panel_grow{0.0F};
   Frame documents{.min_width = 160.0F};
   Grow documents_grow{1.0F};
+  Frame bottom_panel{.height = default_bottom_panel_height, .min_height = 120.0F, .max_height = 480.0F};
+  Grow bottom_panel_grow{0.0F};
+  Frame vertical_documents{.min_height = 120.0F};
+  Grow vertical_documents_grow{1.0F};
   bool operator==(const PaneSizes&) const = default;
 };
 
@@ -341,6 +346,7 @@ struct Workspace {
   State<std::string> left_panel{std::string{}};
   State<std::string> right_panel{std::string{}};
   State<bool> prefer_right_panel{false};
+  State<std::string> bottom_panel{std::string{}};
   State<bool> picking{false};
   State<bool> showing_open_issues{false};
   State<std::shared_ptr<CloseRequest>> closing{std::shared_ptr<CloseRequest>{}};
@@ -490,6 +496,8 @@ struct FolioState {
         .library_expanded = workspace.library_expanded.Get(),
         .left_panel = workspace.left_panel.Get(), .right_panel = workspace.right_panel.Get(),
         .right_panel_width = workspace.pane_sizes->right_panel.width.value_or(default_sidebar_width),
+        .bottom_panel = workspace.bottom_panel.Get(),
+        .bottom_panel_height = workspace.pane_sizes->bottom_panel.height.value_or(default_bottom_panel_height),
     };
     for (const auto& folder : workspace.folders.Get()) {
       if (const auto& unresolved = folder->unresolved.Get()) {
@@ -5035,12 +5043,20 @@ View SidePanelRail(WorkbenchActions actions, std::vector<SidePanelInfo> panels, 
             workspace->left_panel = selected ? std::string{} : id;
             actions.sidebar_open = !selected;
             workspace->prefer_right_panel = false;
-          } else {
+          } else if (side == SidePanelSide::Right) {
             workspace->right_panel = selected ? std::string{} : id;
             workspace->prefer_right_panel = !selected;
+          } else {
+            workspace->bottom_panel = selected ? std::string{} : id;
           }
           actions.folio->Persist(*workspace);
         }).Key(panel.id));
+  }
+  if (side == SidePanelSide::Bottom) {
+    return ScrollView(Row{std::move(buttons)}.With(Padding(EdgeInsets::Symmetric(6.0F, 2.0F)), Spacing(4.0F)))
+        .ScrollAxis(Axis::Horizontal)
+        .With(Frame{.height = 40.0F}, Background(theme.colors.surface_container), ScrollBar(),
+              Semantics{.identifier = "side-panel-rail-bottom"});
   }
   return ScrollView(Column{std::move(buttons)}.With(Padding(2.0F), Spacing(4.0F)))
       .With(Frame{.width = 40.0F}, Background(theme.colors.surface_container), ScrollBar(),
@@ -5055,8 +5071,10 @@ View WorkbenchPanes(WorkbenchActions actions, bool desktop, ViewportClass viewpo
   bool left_visible = actions.sidebar_open.Get();
   View left_content;
   View right_content;
+  View bottom_content;
   View left_rail;
   View right_rail;
+  View bottom_rail;
 #ifdef FREEIDE_HAS_PLUGINKIT
   if (auto plugins = actions.folio->file_plugins; plugins && viewport != ViewportClass::Compact && plugins->ready.Get() &&
       plugins->package_work.Get() != FilePlugins::PackageWork::Changing &&
@@ -5064,8 +5082,11 @@ View WorkbenchPanes(WorkbenchActions actions, bool desktop, ViewportClass viewpo
     const bool expanded = viewport == ViewportClass::Expanded;
     std::vector<SidePanelInfo> left;
     std::vector<SidePanelInfo> right;
+    std::vector<SidePanelInfo> bottom;
     for (const auto& panel : plugins->SidePanels()) {
-      (panel.side == SidePanelSide::Left ? left : right).push_back(panel);
+      if (panel.side == SidePanelSide::Left) left.push_back(panel);
+      else if (panel.side == SidePanelSide::Right) right.push_back(panel);
+      else bottom.push_back(panel);
     }
     const auto make_panel = [actions, plugins](const std::vector<SidePanelInfo>& panels,
                             State<std::string> selected, bool visible, View& content) -> std::string {
@@ -5083,6 +5104,7 @@ View WorkbenchPanes(WorkbenchActions actions, bool desktop, ViewportClass viewpo
     if (!expanded && right_requested && workspace->prefer_right_panel.Get()) left_visible = false;
     auto active_left = make_panel(left, workspace->left_panel, left_visible, left_content);
     auto active_right = make_panel(right, workspace->right_panel, expanded || !left_visible, right_content);
+    auto active_bottom = make_panel(bottom, workspace->bottom_panel, true, bottom_content);
     const bool files_visible = left_visible && active_left.empty();
     if (!left.empty()) {
       left_rail = SidePanelRail(actions, std::move(left), SidePanelSide::Left, std::move(active_left), files_visible);
@@ -5090,16 +5112,42 @@ View WorkbenchPanes(WorkbenchActions actions, bool desktop, ViewportClass viewpo
     if (!right.empty()) {
       right_rail = SidePanelRail(actions, std::move(right), SidePanelSide::Right, std::move(active_right), false);
     }
+    if (!bottom.empty()) {
+      bottom_rail = SidePanelRail(actions, std::move(bottom), SidePanelSide::Bottom, std::move(active_bottom), false);
+    }
   }
 #endif
   const bool right_visible = static_cast<bool>(right_content);
+  const bool bottom_visible = static_cast<bool>(bottom_content);
   if (left_visible && !left_content) left_content = Sidebar(actions, desktop);
   const bool split = left_visible || right_visible;
+  View center_area = DocumentArea(actions).With(split ? sizes.documents : Frame{}, split ? sizes.documents_grow : Grow{})
+      .Key("documents");
+  if (bottom_visible) {
+    center_area = SplitLayout{
+        DocumentArea(actions).With(sizes.vertical_documents, sizes.vertical_documents_grow).Key("documents-top"),
+        Column{std::move(bottom_content).With(Grow())}
+            .With(sizes.bottom_panel, sizes.bottom_panel_grow, CrossAlign(CrossAxisAlignment::Stretch))
+            .Key("bottom-panel"),
+    }.Orientation(Axis::Vertical).OnChanged([actions, workspace](const std::vector<SplitChange>& changes) {
+      workspace->pane_sizes.Update([&](PaneSizes& next) {
+        for (const auto& change : changes) {
+          if (change.index == 0) {
+            next.vertical_documents = change.frame;
+            next.vertical_documents_grow = change.grow;
+          } else {
+            next.bottom_panel = change.frame;
+            next.bottom_panel_grow = change.grow;
+          }
+        }
+      });
+      actions.folio->Persist(*workspace);
+    }).With(split ? sizes.documents : Frame{}, split ? sizes.documents_grow : Grow{}).Key("documents");
+  }
   auto panes = SplitLayout{
       left_visible ? Column{std::move(left_content).With(Grow())}
           .With(sizes.sidebar, sizes.sidebar_grow, CrossAlign(CrossAxisAlignment::Stretch)).Key("sidebar") : View{},
-      DocumentArea(actions).With(split ? sizes.documents : Frame{}, split ? sizes.documents_grow : Grow{})
-          .Key("documents"),
+      std::move(center_area),
       right_visible ? Column{std::move(right_content).With(Grow())}
           .With(sizes.right_panel, sizes.right_panel_grow, CrossAlign(CrossAxisAlignment::Stretch)).Key("right-panel") : View{},
   }.OnChanged([actions, workspace, left_visible, right_visible](const std::vector<SplitChange>& changes) {
@@ -5120,8 +5168,11 @@ View WorkbenchPanes(WorkbenchActions actions, bool desktop, ViewportClass viewpo
     });
     actions.folio->Persist(*workspace);
   }).With(Grow());
-  return Row{std::move(left_rail), std::move(panes), std::move(right_rail)}
-      .With(Grow(), CrossAlign(CrossAxisAlignment::Stretch));
+  return Column{
+      Row{std::move(left_rail), std::move(panes), std::move(right_rail)}
+          .With(Grow(), CrossAlign(CrossAxisAlignment::Stretch)),
+      std::move(bottom_rail),
+  }.With(Grow(), CrossAlign(CrossAxisAlignment::Stretch));
 }
 
 View DirtyDot(const ThemeSpec& theme, bool dirty) {
@@ -5420,10 +5471,13 @@ void InstallWorkbench(WindowContext& context) {
     workspace->showing_outline = record->showing_outline;
     workspace->left_panel = std::move(record->left_panel);
     workspace->right_panel = std::move(record->right_panel);
+    workspace->bottom_panel = std::move(record->bottom_panel);
     workspace->pane_sizes.Update([&](PaneSizes& sizes) {
       sizes.sidebar.width = std::clamp(record->sidebar_width, *sizes.sidebar.min_width, *sizes.sidebar.max_width);
       sizes.right_panel.width = std::clamp(record->right_panel_width, *sizes.right_panel.min_width,
                                           *sizes.right_panel.max_width);
+      sizes.bottom_panel.height = std::clamp(record->bottom_panel_height, *sizes.bottom_panel.min_height,
+                                             *sizes.bottom_panel.max_height);
     });
     std::vector<Entry> folders;
     for (auto& root : record->folders) {
