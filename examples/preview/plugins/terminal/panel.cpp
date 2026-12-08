@@ -29,8 +29,33 @@ using freeide::plugins::ProjectContext;
 using TabId = std::uint64_t;
 
 struct Labels {
-  bool chinese;
-  const char* operator()(const char* english, const char* zh) const { return chinese ? zh : english; }
+  enum class Lang { En, Zh, Ja, Ko, De, Fr, Es };
+  Lang lang = Lang::En;
+
+  static Labels FromTag(std::string_view tag) {
+    if (tag.starts_with("zh")) return {Lang::Zh};
+    if (tag.starts_with("ja")) return {Lang::Ja};
+    if (tag.starts_with("ko")) return {Lang::Ko};
+    if (tag.starts_with("de")) return {Lang::De};
+    if (tag.starts_with("fr")) return {Lang::Fr};
+    if (tag.starts_with("es")) return {Lang::Es};
+    return {Lang::En};
+  }
+
+  const char* operator()(const char* en, const char* zh, const char* ja = nullptr,
+                         const char* ko = nullptr, const char* de = nullptr,
+                         const char* fr = nullptr, const char* es = nullptr) const {
+    switch (lang) {
+    case Lang::Zh: return zh ? zh : en;
+    case Lang::Ja: return ja ? ja : en;
+    case Lang::Ko: return ko ? ko : en;
+    case Lang::De: return de ? de : en;
+    case Lang::Fr: return fr ? fr : en;
+    case Lang::Es: return es ? es : en;
+    case Lang::En: return en;
+    }
+    return en;
+  }
 };
 
 struct TerminalTab {
@@ -143,19 +168,21 @@ std::string StatusText(const TerminalSnapshot& snapshot, Labels labels) {
   if (snapshot.error) return snapshot.error->message;
   if (snapshot.active_command) {
     return snapshot.active_command->cancelling
-        ? labels("Stopping", "正在停止")
-        : std::string(labels("Running ", "运行中 ")) + snapshot.active_command->name;
+        ? labels("Stopping", "正在停止", "停止中", "중지 중", "Wird gestoppt", "Arrêt", "Deteniendo")
+        : std::string(labels("Running ", "运行中 ", "実行中 ", "실행 중 ", "Läuft ", "Exécution ", "Ejecutando ")) +
+              snapshot.active_command->name;
   }
   switch (snapshot.status) {
-  case TerminalStatus::Open: return labels("Ready", "就绪");
-  case TerminalStatus::Closing: return labels("Closing", "正在关闭");
-  case TerminalStatus::Closed: return labels("Closed", "已关闭");
-  case TerminalStatus::Failed: return labels("Failed", "失败");
+  case TerminalStatus::Open: return labels("Ready", "就绪", "準備完了", "준비됨", "Bereit", "Prêt", "Listo");
+  case TerminalStatus::Closing: return labels("Closing", "正在关闭", "終了中", "닫는 중", "Wird geschlossen", "Fermeture", "Cerrando");
+  case TerminalStatus::Closed: return labels("Closed", "已关闭", "終了", "닫힘", "Geschlossen", "Fermé", "Cerrado");
+  case TerminalStatus::Failed: return labels("Failed", "失败", "失敗", "실패", "Fehlgeschlagen", "Échec", "Error");
   case TerminalStatus::Exited:
     if (snapshot.exit && snapshot.exit->code) {
-      return std::string(labels("Exited (", "已退出 (")) + std::to_string(*snapshot.exit->code) + ")";
+      return std::string(labels("Exited (", "已退出 (", "終了 (", "종료 (", "Beendet (", "Terminé (", "Finalizado (")) +
+             std::to_string(*snapshot.exit->code) + ")";
     }
-    return labels("Disconnected", "已断开");
+    return labels("Disconnected", "已断开", "切断", "연결 끊김", "Getrennt", "Déconnecté", "Desconectado");
   }
   return {};
 }
@@ -199,7 +226,7 @@ void StartTabSession(TabId tab_id, State<TerminalTabsState> tabs, const TaskScop
 
 View ActiveTerminalView(ProjectContext project) {
   const auto& theme = UseTheme();
-  const Labels labels{UseEnvironment<Locale>().LanguageTag().starts_with("zh")};
+  const Labels labels = Labels::FromTag(UseEnvironment<Locale>().LanguageTag());
   const auto tasks = UseTaskScope();
   const auto app_tasks = UseApplicationTaskScope();
   const auto host = UseEnvironment<freeide::plugins::SidePanelHost>();
@@ -213,7 +240,8 @@ View ActiveTerminalView(ProjectContext project) {
       id = state.next_id++;
       state.tabs.push_back(TerminalTab{
           .id = id,
-          .title = std::string(labels("Terminal ", "终端 ")) + std::to_string(id),
+          .title = std::string(labels("Terminal ", "终端 ", "ターミナル ", "터미널 ", "Terminal ", "Terminal ", "Terminal ")) +
+                   std::to_string(id),
           .session = std::nullopt,
           .error = {},
           .loading = true,
@@ -282,9 +310,10 @@ View ActiveTerminalView(ProjectContext project) {
         .With(Padding(EdgeInsets::Symmetric(6.0F, 4.0F)),
               Foreground(theme.colors.on_surface_variant),
               PointerCursor(PointerCursorKind::Hand),
-              Tooltip(labels("Close tab", "关闭标签页")),
+              Tooltip(labels("Close tab", "关闭标签页", "タブを閉じる", "탭 닫기", "Tab schließen", "Fermer l'onglet", "Cerrar pestaña")),
               Focusable{},
-              Semantics{.role = SemanticRole::Button, .label = labels("Close tab", "关闭标签页")})
+              Semantics{.role = SemanticRole::Button,
+                        .label = labels("Close tab", "关闭标签页", "タブを閉じる", "탭 닫기", "Tab schließen", "Fermer l'onglet", "Cerrar pestaña")})
         .OnClick([close_tab, id = tab.id] { close_tab(id); });
     tab_views.Add(Row{std::move(select_button), std::move(close_button)}
         .With(CrossAlign(CrossAxisAlignment::Center),
@@ -297,9 +326,10 @@ View ActiveTerminalView(ProjectContext project) {
             CornerRadius(theme.shapes.small),
             Background(theme.colors.surface_container_low),
             PointerCursor(PointerCursorKind::Hand),
-            Tooltip(labels("New terminal", "新建终端")),
+            Tooltip(labels("New terminal", "新建终端", "新しいターミナル", "새 터미널", "Neues Terminal", "Nouveau terminal", "Nueva terminal")),
             Focusable{},
-            Semantics{.role = SemanticRole::Button, .label = labels("New terminal", "新建终端")})
+            Semantics{.role = SemanticRole::Button,
+                      .label = labels("New terminal", "新建终端", "新しいターミナル", "새 터미널", "Neues Terminal", "Nouveau terminal", "Nueva terminal")})
       .OnClick(add_tab));
 
   auto tab_bar = ScrollView(Row{std::move(tab_views)}.With(Padding(EdgeInsets::Symmetric(6.0F, 4.0F)), Spacing(4.0F)))
@@ -336,7 +366,8 @@ View ActiveTerminalView(ProjectContext project) {
           Text(StatusText(snapshot, labels))
               .Style({Font::System(12.0F), snapshot.error ? theme.colors.error : theme.colors.on_surface_variant})
               .LineLimit(1).Overflow(TextOverflow::Ellipsis).With(Grow()),
-          ended ? View(Button(labels("Revive", "唤醒")).OnClick([revive_tab, id = tab.id] { revive_tab(id); })) : View{},
+          ended ? View(Button(labels("Revive", "唤醒", "再起動", "다시 시작", "Neu starten", "Relancer", "Reactivar"))
+                         .OnClick([revive_tab, id = tab.id] { revive_tab(id); })) : View{},
           Text(size_label).Style({Font::Monospace(12.0F), theme.colors.on_surface_variant}),
       }.With(Padding(EdgeInsets::Symmetric(8.0F, 4.0F)), Spacing(8.0F),
              CrossAlign(CrossAxisAlignment::Center), Background(theme.colors.surface_container));
@@ -345,14 +376,15 @@ View ActiveTerminalView(ProjectContext project) {
     } else if (!tab.error.empty()) {
       body = Column{
           Text(tab.error).With(Foreground(theme.colors.error)),
-          Button(labels("Retry", "重试")).OnClick([revive_tab, id = tab.id] { revive_tab(id); }),
+          Button(labels("Retry", "重试", "再試行", "재시도", "Wiederholen", "Réessayer", "Reintentar"))
+              .OnClick([revive_tab, id = tab.id] { revive_tab(id); }),
       }.With(Grow(), Padding(12.0F), Spacing(8.0F), CrossAlign(CrossAxisAlignment::Start));
     }
   } else {
     body = Column{
-        Text(labels("No active terminal tabs.", "暂无打开的终端标签页。"))
+        Text(labels("No active terminal tabs.", "暂无打开的终端标签页。", "開いているターミナルタブがありません。", "열린 터미널 탭이 없습니다.", "Keine aktiven Terminal-Tabs.", "Aucun onglet de terminal actif.", "No hay pestañas de terminal activas."))
             .With(Foreground(theme.colors.on_surface_variant)),
-        Button(labels("New terminal", "新建终端")).OnClick(add_tab),
+        Button(labels("New terminal", "新建终端", "新しいターミナル", "새 터미널", "Neues Terminal", "Nouveau terminal", "Nueva terminal")).OnClick(add_tab),
     }.With(Grow(), Padding(12.0F), Spacing(8.0F), CrossAlign(CrossAxisAlignment::Start));
   }
 
