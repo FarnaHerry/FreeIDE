@@ -187,19 +187,14 @@ View ActiveTerminalView(ProjectContext project) {
   }, project.id);
 
   const auto current = state.Get();
-  const bool is_open = current.session && current.session->Snapshot().status == TerminalStatus::Open;
-
-  auto toolbar = Row{
-      Button(labels("Ctrl+C", "中断")).OnClick([current] {
-        if (current.session) (void)current.session->Interrupt();
-      }).With(Enabled(is_open)),
-      Button(labels("Restart", "重启")).OnClick(start_session).With(Enabled(!current.loading)),
-  }.With(Padding(EdgeInsets::Symmetric(8.0F, 6.0F)), Spacing(6.0F), CrossAlign(CrossAxisAlignment::Center));
 
   View body;
   View status_bar;
   if (current.session) {
     const auto snapshot = current.session->Snapshot();
+    const bool ended = snapshot.status == TerminalStatus::Exited ||
+                       snapshot.status == TerminalStatus::Failed ||
+                       snapshot.status == TerminalStatus::Closed;
     const auto size_label = std::to_string(snapshot.size.columns) + " \xC3\x97 " + std::to_string(snapshot.size.rows);
     TerminalStyle terminal_style{
         .font = Font::Monospace(13.0F),
@@ -216,20 +211,25 @@ View ActiveTerminalView(ProjectContext project) {
         Text(StatusText(snapshot, labels))
             .Style({Font::System(12.0F), snapshot.error ? theme.colors.error : theme.colors.on_surface_variant})
             .LineLimit(1).Overflow(TextOverflow::Ellipsis).With(Grow()),
+        ended ? View(Button(labels("Revive", "唤醒")).OnClick(start_session)) : View{},
         Text(size_label).Style({Font::Monospace(12.0F), theme.colors.on_surface_variant}),
-    }.With(Padding(EdgeInsets::Symmetric(8.0F, 4.0F)), Spacing(8.0F), Background(theme.colors.surface_container));
+    }.With(Padding(EdgeInsets::Symmetric(8.0F, 4.0F)), Spacing(8.0F),
+           CrossAlign(CrossAxisAlignment::Center), Background(theme.colors.surface_container));
   } else if (current.loading) {
     body = Column{ProgressBar()}.With(Grow(), Padding(12.0F));
   } else if (!current.error.empty()) {
-    body = Text(current.error).With(Grow(), Padding(12.0F), Foreground(theme.colors.error));
+    body = Column{
+        Text(current.error).With(Foreground(theme.colors.error)),
+        Button(labels("Retry", "重试")).OnClick(start_session),
+    }.With(Grow(), Padding(12.0F), Spacing(8.0F), CrossAlign(CrossAxisAlignment::Start));
   } else {
-    body = Text(labels("Terminal is idle.", "终端未启动。"))
-        .With(Grow(), Padding(12.0F), Foreground(theme.colors.on_surface_variant));
+    body = Column{
+        Text(labels("Terminal is suspended.", "终端已挂起。")).With(Foreground(theme.colors.on_surface_variant)),
+        Button(labels("Start", "启动")).OnClick(start_session),
+    }.With(Grow(), Padding(12.0F), Spacing(8.0F), CrossAlign(CrossAxisAlignment::Start));
   }
 
   return Column{
-      std::move(toolbar),
-      Divider(),
       std::move(body),
       std::move(status_bar),
   }.With(Grow(), CrossAlign(CrossAxisAlignment::Stretch), ClipChildren());
