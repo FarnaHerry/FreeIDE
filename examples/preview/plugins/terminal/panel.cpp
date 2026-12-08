@@ -201,7 +201,17 @@ View ActiveTerminalView(ProjectContext project) {
   if (current.session) {
     const auto snapshot = current.session->Snapshot();
     const auto size_label = std::to_string(snapshot.size.columns) + " \xC3\x97 " + std::to_string(snapshot.size.rows);
-    body = Terminal(*current.session).With(Grow(), focus, Semantics{.identifier = "freeide-terminal"});
+    TerminalStyle terminal_style{
+        .font = Font::Monospace(13.0F),
+        .line_height_scale = 1.2F,
+        .foreground = theme.colors.on_surface,
+        .background = theme.colors.surface,
+        .cursor = theme.colors.primary,
+        .selection = theme.colors.primary_container,
+        .ansi = std::nullopt,
+    };
+    body = Terminal(*current.session, std::move(terminal_style))
+        .With(Grow(), focus, Semantics{.identifier = "freeide-terminal"});
     status_bar = Row{
         Text(StatusText(snapshot, labels))
             .Style({Font::System(12.0F), snapshot.error ? theme.colors.error : theme.colors.on_surface_variant})
