@@ -106,6 +106,10 @@ FolioSettings LoadSettings(const std::optional<File>& directory) {
     const auto value = line.substr(separator + 1);
     if (key == "theme" && (value == system_theme || std::ranges::find(themes, value, &ThemePreset::id) != themes.end())) {
       settings.theme = value;
+    } else if (key == "language" &&
+               (value == "en" || value == "zh" || value == "ja" || value == "ko" ||
+                value == "de" || value == "fr" || value == "es")) {
+      settings.language = value;
     } else if (key == "ui_font_percent") {
       int percent = 0;
       const auto end = value.data() + value.size();
@@ -138,6 +142,7 @@ FolioSettings LoadSettings(const std::optional<File>& directory) {
 std::string SerializeSettings(const FolioSettings& settings) {
   auto content = "theme=" + settings.theme + "\ntext_size=" + std::to_string(settings.editor.text_size) +
       "\nreading_width=" + std::to_string(settings.editor.reading_width) + "\n";
+  if (!settings.language.empty()) content += "language=" + settings.language + "\n";
   if (settings.ui_font_percent != 100) content += "ui_font_percent=" + std::to_string(settings.ui_font_percent) + "\n";
   if (!settings.editor.code_font.empty()) content += "code_font=" + settings.editor.code_font + "\n";
   if (settings.editor.use_system_code_font) content += "use_system_code_font=1\n";
@@ -559,7 +564,37 @@ View SettingsAppearance() {
   const auto& settings = store->Get();
   const auto draft_scale = UseState(std::optional<float>{});
   const float displayed_scale = draft_scale.Get().value_or(static_cast<float>(settings.ui_font_percent));
+  constexpr std::array<std::pair<const char*, const char*>, 7> kLanguages{{
+      {"en", "English"},
+      {"zh", "简体中文"},
+      {"ja", "日本語"},
+      {"ko", "한국어"},
+      {"de", "Deutsch"},
+      {"fr", "Français"},
+      {"es", "Español"},
+  }};
+  Views language_buttons;
+  const auto add_language = [&](std::string tag, StringVariant label) {
+    const bool selected = settings.language == tag;
+    language_buttons.Add(Button(std::move(label))
+        .OnClick([store, tag = std::move(tag)] {
+          auto next = store->Get();
+          if (next.language == tag) return;
+          next.language = tag;
+          store->Set(std::move(next));
+        })
+        .With(Background(selected ? theme.colors.primary_container : theme.colors.surface_container),
+              Foreground(selected ? theme.colors.on_primary_container : theme.colors.on_surface),
+              Semantics{.selected = selected}));
+  };
+  add_language("", l10n::follow_system);
+  for (const auto& [tag, label] : kLanguages) {
+    add_language(tag, StringVariant(label));
+  }
   return Column{
+    SectionLabel(l10n::ui_language, theme),
+    Flow{std::move(language_buttons)}.With(Spacing(8.0F)),
+    Divider(),
     Row{SectionLabel(l10n::ui_font_scale, theme).With(Grow()),
         SettingsLabel(std::to_string(static_cast<int>(displayed_scale)) + "%", theme)}
         .With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)),
