@@ -4,6 +4,8 @@
 #include <huxerui/pluginkit/plugin.h>
 #include <huxerui/terminal.h>
 
+#include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <optional>
@@ -24,16 +26,25 @@ namespace {
 using namespace huxerui;
 using namespace huxerui::terminal;
 using freeide::plugins::ProjectContext;
+using TabId = std::uint64_t;
 
 struct Labels {
   bool chinese;
   const char* operator()(const char* english, const char* zh) const { return chinese ? zh : english; }
 };
 
-struct PanelState {
+struct TerminalTab {
+  TabId id = 0;
+  std::string title;
   std::optional<TerminalSession> session;
   std::string error;
   bool loading = false;
+};
+
+struct TerminalTabsState {
+  std::vector<TerminalTab> tabs;
+  std::optional<TabId> active;
+  TabId next_id = 1;
 };
 
 std::optional<std::filesystem::path> ResolveWorkingDirectory(const ProjectContext& project) {
@@ -149,87 +160,200 @@ std::string StatusText(const TerminalSnapshot& snapshot, Labels labels) {
   return {};
 }
 
+void CloseSession(TerminalSession session, const TaskScope& app_tasks) {
+  app_tasks.Launch([session = std::move(session)]() -> Task<void> {
+    (void)co_await session.CloseAsync();
+  });
+}
+
+void StartTabSession(TabId tab_id, State<TerminalTabsState> tabs, const TaskScope& tasks,
+                     const TaskScope& app_tasks, const ViewHandle& focus,
+                     std::optional<std::filesystem::path> cwd) {
+  tasks.Launch([tab_id, tabs, app_tasks, focus, cwd = std::move(cwd)]() -> Task<void> {
+    auto shell = DefaultShellOptions(cwd);
+    auto result = shell
+        ? co_await OpenShellAsync(std::move(*shell))
+        : OpenFallbackCommands(cwd);
+    bool should_focus = false;
+    std::optional<TerminalSession> orphan;
+    tabs.Update([&](TerminalTabsState& state) {
+      const auto it = std::ranges::find(state.tabs, tab_id, &TerminalTab::id);
+      if (it == state.tabs.end()) {
+        if (result.Succeeded()) orphan = std::move(result).Value();
+        return;
+      }
+      it->loading = false;
+      if (result.Succeeded()) {
+        if (it->session) orphan = std::move(*it->session);
+        it->session = std::move(result).Value();
+        it->error.clear();
+        should_focus = state.active == tab_id;
+      } else {
+        it->error = std::move(result).Error().message;
+      }
+    });
+    if (orphan) CloseSession(std::move(*orphan), app_tasks);
+    if (should_focus) focus.RequestFocus();
+  });
+}
+
 View ActiveTerminalView(ProjectContext project) {
   const auto& theme = UseTheme();
   const Labels labels{UseEnvironment<Locale>().LanguageTag().starts_with("zh")};
   const auto tasks = UseTaskScope();
   const auto app_tasks = UseApplicationTaskScope();
   const auto focus = UseViewHandle();
-  const auto state = UseState(PanelState{});
+  const auto tabs = UseState(TerminalTabsState{});
   const auto cwd = ResolveWorkingDirectory(project);
 
-  const auto close_existing = [state, app_tasks] {
-    if (const auto current = state->session) {
-      app_tasks.Launch([current]() -> Task<void> { (void)co_await current->CloseAsync(); });
-    }
+  const auto add_tab = [tabs, tasks, app_tasks, focus, cwd, labels] {
+    TabId id = 0;
+    tabs.Update([&](TerminalTabsState& state) {
+      id = state.next_id++;
+      state.tabs.push_back(TerminalTab{
+          .id = id,
+          .title = std::string(labels("Terminal ", "终端 ")) + std::to_string(id),
+          .session = std::nullopt,
+          .error = {},
+          .loading = true,
+      });
+      state.active = id;
+    });
+    StartTabSession(id, tabs, tasks, app_tasks, focus, cwd);
   };
 
-  const auto start_session = [state, tasks, app_tasks, focus, cwd, close_existing] {
-    close_existing();
-    state = PanelState{.session = std::nullopt, .error = {}, .loading = true};
-    tasks.Launch([state, app_tasks, focus, cwd]() -> Task<void> {
-      auto shell = DefaultShellOptions(cwd);
-      auto result = shell
-          ? co_await OpenShellAsync(std::move(*shell))
-          : OpenFallbackCommands(cwd);
-      if (result.Succeeded()) {
-        state = PanelState{.session = std::move(result).Value(), .error = {}, .loading = false};
-        focus.RequestFocus();
-      } else {
-        state = PanelState{.session = std::nullopt, .error = std::move(result).Error().message, .loading = false};
+  const auto revive_tab = [tabs, tasks, app_tasks, focus, cwd](TabId id) {
+    std::optional<TerminalSession> previous;
+    tabs.Update([&](TerminalTabsState& state) {
+      const auto it = std::ranges::find(state.tabs, id, &TerminalTab::id);
+      if (it == state.tabs.end()) return;
+      previous = std::move(it->session);
+      it->session.reset();
+      it->error.clear();
+      it->loading = true;
+    });
+    if (previous) CloseSession(std::move(*previous), app_tasks);
+    StartTabSession(id, tabs, tasks, app_tasks, focus, cwd);
+  };
+
+  const auto close_tab = [tabs, app_tasks](TabId id) {
+    std::optional<TerminalSession> removed;
+    tabs.Update([&](TerminalTabsState& state) {
+      const auto it = std::ranges::find(state.tabs, id, &TerminalTab::id);
+      if (it == state.tabs.end()) return;
+      removed = std::move(it->session);
+      const auto next_it = state.tabs.erase(it);
+      if (state.active == id) {
+        if (state.tabs.empty()) state.active.reset();
+        else state.active = next_it == state.tabs.end() ? state.tabs.back().id : next_it->id;
       }
     });
+    if (removed) CloseSession(std::move(*removed), app_tasks);
   };
 
-  Lifecycle([start_session, close_existing] {
-    start_session();
-    return [close_existing] { close_existing(); };
+  Lifecycle([add_tab, tabs, app_tasks] {
+    if (tabs->tabs.empty()) add_tab();
+    return [tabs, app_tasks] {
+      for (const auto& tab : tabs->tabs) {
+        if (tab.session) CloseSession(*tab.session, app_tasks);
+      }
+    };
   }, project.id);
 
-  const auto current = state.Get();
+  const auto state = tabs.Get();
+  Views tab_views;
+  for (const auto& tab : state.tabs) {
+    const bool selected = state.active == tab.id;
+    auto select_button = Text(tab.title, TextRole::Label)
+        .With(Padding(EdgeInsets::Symmetric(8.0F, 4.0F)),
+              PointerCursor(PointerCursorKind::Hand),
+              Focusable{},
+              Semantics{.role = SemanticRole::Tab, .label = tab.title, .selected = selected})
+        .OnClick([tabs, focus, id = tab.id] {
+          tabs.Update([id](TerminalTabsState& next) { next.active = id; });
+          focus.RequestFocus();
+        });
+    auto close_button = Text("\xC3\x97", TextRole::Label)
+        .With(Padding(EdgeInsets::Symmetric(6.0F, 4.0F)),
+              Foreground(theme.colors.on_surface_variant),
+              PointerCursor(PointerCursorKind::Hand),
+              Tooltip(labels("Close tab", "关闭标签页")),
+              Focusable{},
+              Semantics{.role = SemanticRole::Button, .label = labels("Close tab", "关闭标签页")})
+        .OnClick([close_tab, id = tab.id] { close_tab(id); });
+    tab_views.Add(Row{std::move(select_button), std::move(close_button)}
+        .With(CrossAlign(CrossAxisAlignment::Center),
+              CornerRadius(theme.shapes.small),
+              Background(selected ? theme.colors.surface_container_highest : theme.colors.surface_container_low))
+        .Key(tab.id));
+  }
+  tab_views.Add(Text("+", TextRole::Label)
+      .With(Padding(EdgeInsets::Symmetric(10.0F, 4.0F)),
+            CornerRadius(theme.shapes.small),
+            Background(theme.colors.surface_container_low),
+            PointerCursor(PointerCursorKind::Hand),
+            Tooltip(labels("New terminal", "新建终端")),
+            Focusable{},
+            Semantics{.role = SemanticRole::Button, .label = labels("New terminal", "新建终端")})
+      .OnClick(add_tab));
+
+  auto tab_bar = ScrollView(Row{std::move(tab_views)}.With(Padding(EdgeInsets::Symmetric(6.0F, 4.0F)), Spacing(4.0F)))
+      .ScrollAxis(Axis::Horizontal)
+      .With(Frame{.height = 34.0F}, Background(theme.colors.surface_container), ScrollBar());
+
+  const auto active_it = state.active
+      ? std::ranges::find(state.tabs, *state.active, &TerminalTab::id)
+      : state.tabs.end();
 
   View body;
   View status_bar;
-  if (current.session) {
-    const auto snapshot = current.session->Snapshot();
-    const bool ended = snapshot.status == TerminalStatus::Exited ||
-                       snapshot.status == TerminalStatus::Failed ||
-                       snapshot.status == TerminalStatus::Closed;
-    const auto size_label = std::to_string(snapshot.size.columns) + " \xC3\x97 " + std::to_string(snapshot.size.rows);
-    TerminalStyle terminal_style{
-        .font = Font::Monospace(13.0F),
-        .line_height_scale = 1.2F,
-        .foreground = theme.colors.on_surface,
-        .background = theme.colors.surface,
-        .cursor = theme.colors.primary,
-        .selection = theme.colors.primary_container,
-        .ansi = std::nullopt,
-    };
-    body = Terminal(*current.session, std::move(terminal_style))
-        .With(Grow(), focus, Semantics{.identifier = "freeide-terminal"});
-    status_bar = Row{
-        Text(StatusText(snapshot, labels))
-            .Style({Font::System(12.0F), snapshot.error ? theme.colors.error : theme.colors.on_surface_variant})
-            .LineLimit(1).Overflow(TextOverflow::Ellipsis).With(Grow()),
-        ended ? View(Button(labels("Revive", "唤醒")).OnClick(start_session)) : View{},
-        Text(size_label).Style({Font::Monospace(12.0F), theme.colors.on_surface_variant}),
-    }.With(Padding(EdgeInsets::Symmetric(8.0F, 4.0F)), Spacing(8.0F),
-           CrossAlign(CrossAxisAlignment::Center), Background(theme.colors.surface_container));
-  } else if (current.loading) {
-    body = Column{ProgressBar()}.With(Grow(), Padding(12.0F));
-  } else if (!current.error.empty()) {
-    body = Column{
-        Text(current.error).With(Foreground(theme.colors.error)),
-        Button(labels("Retry", "重试")).OnClick(start_session),
-    }.With(Grow(), Padding(12.0F), Spacing(8.0F), CrossAlign(CrossAxisAlignment::Start));
+  if (active_it != state.tabs.end()) {
+    const auto& tab = *active_it;
+    if (tab.session) {
+      const auto snapshot = tab.session->Snapshot();
+      const bool ended = snapshot.status == TerminalStatus::Exited ||
+                         snapshot.status == TerminalStatus::Failed ||
+                         snapshot.status == TerminalStatus::Closed;
+      const auto size_label = std::to_string(snapshot.size.columns) + " \xC3\x97 " + std::to_string(snapshot.size.rows);
+      TerminalStyle terminal_style{
+          .font = Font::Monospace(13.0F),
+          .line_height_scale = 1.2F,
+          .foreground = theme.colors.on_surface,
+          .background = theme.colors.surface,
+          .cursor = theme.colors.primary,
+          .selection = theme.colors.primary_container,
+          .ansi = std::nullopt,
+      };
+      body = Terminal(*tab.session, std::move(terminal_style))
+          .Key(tab.id)
+          .With(Grow(), focus, Semantics{.identifier = "freeide-terminal"});
+      status_bar = Row{
+          Text(StatusText(snapshot, labels))
+              .Style({Font::System(12.0F), snapshot.error ? theme.colors.error : theme.colors.on_surface_variant})
+              .LineLimit(1).Overflow(TextOverflow::Ellipsis).With(Grow()),
+          ended ? View(Button(labels("Revive", "唤醒")).OnClick([revive_tab, id = tab.id] { revive_tab(id); })) : View{},
+          Text(size_label).Style({Font::Monospace(12.0F), theme.colors.on_surface_variant}),
+      }.With(Padding(EdgeInsets::Symmetric(8.0F, 4.0F)), Spacing(8.0F),
+             CrossAlign(CrossAxisAlignment::Center), Background(theme.colors.surface_container));
+    } else if (tab.loading) {
+      body = Column{ProgressBar()}.With(Grow(), Padding(12.0F));
+    } else if (!tab.error.empty()) {
+      body = Column{
+          Text(tab.error).With(Foreground(theme.colors.error)),
+          Button(labels("Retry", "重试")).OnClick([revive_tab, id = tab.id] { revive_tab(id); }),
+      }.With(Grow(), Padding(12.0F), Spacing(8.0F), CrossAlign(CrossAxisAlignment::Start));
+    }
   } else {
     body = Column{
-        Text(labels("Terminal is suspended.", "终端已挂起。")).With(Foreground(theme.colors.on_surface_variant)),
-        Button(labels("Start", "启动")).OnClick(start_session),
+        Text(labels("No active terminal tabs.", "暂无打开的终端标签页。"))
+            .With(Foreground(theme.colors.on_surface_variant)),
+        Button(labels("New terminal", "新建终端")).OnClick(add_tab),
     }.With(Grow(), Padding(12.0F), Spacing(8.0F), CrossAlign(CrossAxisAlignment::Start));
   }
 
   return Column{
+      std::move(tab_bar),
+      Divider(),
       std::move(body),
       std::move(status_bar),
   }.With(Grow(), CrossAlign(CrossAxisAlignment::Stretch), ClipChildren());
