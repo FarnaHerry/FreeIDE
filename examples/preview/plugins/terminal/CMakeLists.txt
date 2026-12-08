@@ -1,0 +1,56 @@
+cmake_minimum_required(VERSION 3.24)
+project(FreeIDETerminal VERSION 0.1.0 LANGUAGES CXX)
+
+option(FREEIDE_TERMINAL_TESTS "Build the Terminal plugin backend tests" OFF)
+if (FREEIDE_TERMINAL_TESTS)
+    enable_testing()
+    add_executable(terminal_tests tests.cpp terminal_session.cpp)
+    target_compile_features(terminal_tests PRIVATE cxx_std_20)
+    if (MSVC)
+        target_compile_options(terminal_tests PRIVATE /utf-8)
+    endif ()
+    add_test(NAME terminal.session COMMAND terminal_tests)
+endif ()
+
+option(FREEIDE_TERMINAL_PLUGIN "Build the FreeIDE native terminal plugin package" ON)
+if (NOT FREEIDE_TERMINAL_PLUGIN)
+    return()
+endif ()
+
+set(HUXERUI_HOME "$ENV{HUXERUI_HOME}" CACHE PATH "HuxerUI SDK directory")
+if (ANDROID)
+    find_package(HuxerUI CONFIG REQUIRED PATHS "${HUXERUI_HOME}" NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
+elseif (WIN32 AND MSVC AND CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
+    find_package(HuxerUI CONFIG REQUIRED COMPONENTS shared HINTS "${HUXERUI_HOME}")
+else ()
+    find_package(HuxerUI CONFIG REQUIRED HINTS "${HUXERUI_HOME}")
+endif ()
+
+set(FREEIDE_PLUGIN_SDK "" CACHE PATH "FreeIDE plugin SDK directory for the selected build configuration")
+foreach (sdk_file IN ITEMS PluginKit.cmake freeide_side_panel.h freeide_project.h cpp-abi.txt LICENSE-Lib-PluginKit.txt pack_fpk.py)
+    if (NOT EXISTS "${FREEIDE_PLUGIN_SDK}/${sdk_file}")
+        message(FATAL_ERROR "Set FREEIDE_PLUGIN_SDK to the output of FreeIDE-plugin-sdk with ${sdk_file}")
+    endif ()
+endforeach ()
+include("${FREEIDE_PLUGIN_SDK}/PluginKit.cmake")
+
+add_library(freeide-terminal MODULE panel.cpp terminal_session.cpp)
+target_compile_features(freeide-terminal PRIVATE cxx_std_20)
+if (MSVC)
+    target_compile_options(freeide-terminal PRIVATE /utf-8)
+endif ()
+if (ANDROID)
+    target_link_options(freeide-terminal PRIVATE "LINKER:--exclude-libs,ALL")
+endif ()
+hpk_add_plugin(freeide-terminal MANIFEST plugin.json.in)
+file(READ "${FREEIDE_PLUGIN_SDK}/cpp-abi.txt" freeide_plugin_abi)
+string(STRIP "${freeide_plugin_abi}" freeide_plugin_abi)
+target_compile_definitions(freeide-terminal PRIVATE "FREEIDE_EXPECTED_PLUGIN_ABI=\"${freeide_plugin_abi}\"")
+
+get_target_property(package_directory freeide-terminal HPK_PACKAGE_DIRECTORY)
+add_custom_target(freeide-terminal-notices
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${package_directory}"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${FREEIDE_PLUGIN_SDK}/LICENSE-Lib-PluginKit.txt"
+        "${package_directory}/LICENSE-Lib-PluginKit.txt"
+    VERBATIM)
+add_dependencies(freeide-terminal-package freeide-terminal-notices)
