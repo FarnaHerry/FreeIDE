@@ -564,7 +564,9 @@ View SettingsAppearance() {
   const auto& settings = store->Get();
   const auto draft_scale = UseState(std::optional<float>{});
   const float displayed_scale = draft_scale.Get().value_or(static_cast<float>(settings.ui_font_percent));
-  constexpr std::array<std::pair<const char*, const char*>, 7> kLanguages{{
+  const auto language_menu = UseMenu();
+  const auto language_anchor = UseViewHandle();
+  static constexpr std::array<std::pair<const char*, const char*>, 7> kLanguages{{
       {"en", "English"},
       {"zh", "简体中文"},
       {"ja", "日本語"},
@@ -573,27 +575,44 @@ View SettingsAppearance() {
       {"fr", "Français"},
       {"es", "Español"},
   }};
-  Views language_buttons;
-  const auto add_language = [&](std::string tag, StringVariant label) {
-    const bool selected = settings.language == tag;
-    language_buttons.Add(Button(std::move(label))
-        .OnClick([store, tag = std::move(tag)] {
-          auto next = store->Get();
-          if (next.language == tag) return;
-          next.language = tag;
-          store->Set(std::move(next));
-        })
-        .With(Background(selected ? theme.colors.primary_container : theme.colors.surface_container),
-              Foreground(selected ? theme.colors.on_primary_container : theme.colors.on_surface),
-              Semantics{.selected = selected}));
-  };
-  add_language("", l10n::follow_system);
+  StringVariant current_language = l10n::follow_system;
   for (const auto& [tag, label] : kLanguages) {
-    add_language(tag, StringVariant(label));
+    if (settings.language == tag) {
+      current_language = StringVariant(label);
+      break;
+    }
   }
+  auto language_dropdown = Row{
+      Text(std::move(current_language), TextRole::Label).With(Grow()),
+      Image(app::images::chevron_down).Tint(theme.colors.on_surface_variant)
+          .With(Frame{.width = 16.0F, .height = 16.0F}, Semantics{.hidden = true}),
+  }.With(Frame{.height = 36.0F, .min_width = 160.0F},
+         Padding(EdgeInsets::Symmetric(12.0F, 6.0F)), Spacing(8.0F),
+         CrossAlign(CrossAxisAlignment::Center),
+         Background(theme.colors.surface_container),
+         Border(theme.colors.outline, 1.0F),
+         CornerRadius(theme.shapes.small),
+         Focusable{}, PointerCursor(PointerCursorKind::Hand), theme.interactions.indication,
+         language_anchor,
+         Semantics{.role = SemanticRole::Button, .label = l10n::ui_language, .identifier = "ui-language-dropdown"})
+   .OnClick([language_menu, language_anchor, store] {
+     std::vector<MenuEntry> entries;
+     const auto set_lang = [store](std::string tag) {
+       auto next = store->Get();
+       if (next.language == tag) return;
+       next.language = std::move(tag);
+       store->Set(std::move(next));
+     };
+     entries.emplace_back(MenuItem(l10n::follow_system, [set_lang] { set_lang({}); }));
+     entries.emplace_back(MenuSection{});
+     for (const auto& [tag, label] : kLanguages) {
+       entries.emplace_back(MenuItem(label, [set_lang, tag = std::string(tag)] { set_lang(tag); }));
+     }
+     language_menu.Show(language_anchor, std::move(entries));
+   });
   return Column{
-    SectionLabel(l10n::ui_language, theme),
-    Flow{std::move(language_buttons)}.With(Spacing(8.0F)),
+    Row{SectionLabel(l10n::ui_language, theme).With(Grow()), std::move(language_dropdown)}
+        .With(Spacing(12.0F), CrossAlign(CrossAxisAlignment::Center)),
     Divider(),
     Row{SectionLabel(l10n::ui_font_scale, theme).With(Grow()),
         SettingsLabel(std::to_string(static_cast<int>(displayed_scale)) + "%", theme)}
