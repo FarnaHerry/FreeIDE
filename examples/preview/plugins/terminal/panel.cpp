@@ -1,15 +1,20 @@
-#include "terminal_session.h"
-
 #include <freeide_project.h>
 #include <freeide_side_panel.h>
 #include <huxerui/huxerui.h>
 #include <huxerui/pluginkit/plugin.h>
+#include <huxerui/terminal.h>
 
-#include <chrono>
-#include <memory>
+#include <cstdlib>
+#include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
+
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
 
 static_assert(std::string_view(huxerui::pluginkit::detail::CppAbi) == FREEIDE_EXPECTED_PLUGIN_ABI,
               "Use the FreeIDE plugin SDK for the same platform and build configuration");
@@ -17,132 +22,206 @@ static_assert(std::string_view(huxerui::pluginkit::detail::CppAbi) == FREEIDE_EX
 namespace {
 
 using namespace huxerui;
+using namespace huxerui::terminal;
 using freeide::plugins::ProjectContext;
-using freeide::terminal::TerminalSession;
-using freeide::terminal::TerminalSnapshot;
 
 struct Labels {
   bool chinese;
   const char* operator()(const char* english, const char* zh) const { return chinese ? zh : english; }
 };
 
-std::string ProjectWorkingDirectory(const ProjectContext& project) {
+struct PanelState {
+  std::optional<TerminalSession> session;
+  std::string error;
+  bool loading = false;
+};
+
+std::optional<std::filesystem::path> ResolveWorkingDirectory(const ProjectContext& project) {
+  std::error_code ec;
   if (project.local_directory) {
-    return project.local_directory->Path();
+    const std::string raw = project.local_directory->Path();
+    const std::u8string_view utf8(reinterpret_cast<const char8_t*>(raw.data()), raw.size());
+    std::filesystem::path dir(utf8);
+    if (std::filesystem::is_directory(dir, ec)) return dir;
   }
-  return {};
+#ifdef _WIN32
+  if (const char* home = std::getenv("USERPROFILE"); home && *home) {
+    std::filesystem::path dir(home);
+    if (std::filesystem::is_directory(dir, ec)) return dir;
+  }
+#else
+  if (const char* home = std::getenv("HOME"); home && *home) {
+    std::filesystem::path dir(home);
+    if (std::filesystem::is_directory(dir, ec)) return dir;
+  }
+#endif
+  return std::nullopt;
 }
 
-Task<void> PollTerminalOutput(std::shared_ptr<TerminalSession> session,
-                              State<TerminalSnapshot> snapshot_state,
-                              ScrollController scroll) {
-  std::uint64_t known = snapshot_state.Get().sequence;
-  while (true) {
-    auto next = co_await RunWorker([session, known] {
-      return session->WaitForUpdate(known, std::chrono::milliseconds(150));
-    });
-    if (next.sequence != known) {
-      known = next.sequence;
-      snapshot_state = std::move(next);
-      scroll.ScrollTo(scroll.Metrics().maximum_offset);
-    } else if (!next.running) {
-      snapshot_state = std::move(next);
-      break;
-    }
+std::optional<TerminalShellOptions> DefaultShellOptions(std::optional<std::filesystem::path> cwd) {
+#ifdef _WIN32
+  return TerminalShellOptions{
+      .executable = "powershell.exe",
+      .arguments = {"-NoLogo", "-NoProfile"},
+      .working_directory = std::move(cwd),
+  };
+#elif defined(__linux__) && !defined(__ANDROID__)
+  const char* shell = std::getenv("SHELL");
+  return TerminalShellOptions{
+      .executable = (shell && *shell) ? shell : "/bin/bash",
+      .arguments = {},
+      .working_directory = std::move(cwd),
+      .environment = {},
+  };
+#elif defined(__APPLE__) && TARGET_OS_OSX
+  const char* shell = std::getenv("SHELL");
+  return TerminalShellOptions{
+      .executable = (shell && *shell) ? shell : "/bin/zsh",
+      .arguments = {},
+      .working_directory = std::move(cwd),
+      .environment = {},
+  };
+#else
+  (void)cwd;
+  return std::nullopt;
+#endif
+}
+
+TerminalResult<TerminalSession> OpenFallbackCommands(const std::optional<std::filesystem::path>& cwd) {
+  return CreateCommandSession({
+      .prompt = "freeide \xE2\x9D\xAF ",
+      .commands = {
+          {.name = "pwd", .help = "Print working directory",
+           .handler = [cwd](TerminalCommandContext context) -> Task<int> {
+             const std::string line = cwd ? cwd->string() + '\n' : std::string("(no local directory)\n");
+             co_return (co_await context.output.WriteAsync(line)).Succeeded() ? 0 : 1;
+           }},
+          {.name = "ls", .help = "List files in the current directory",
+           .handler = [cwd](TerminalCommandContext context) -> Task<int> {
+             if (!cwd) {
+               co_return (co_await context.output.WriteAsync("(no local directory)\n")).Succeeded() ? 0 : 1;
+             }
+             std::error_code ec;
+             std::string listing;
+             for (const auto& entry : std::filesystem::directory_iterator(*cwd, ec)) {
+               if (context.stop_token.stop_requested()) co_return 1;
+               listing += entry.path().filename().string();
+               if (entry.is_directory(ec)) listing += '/';
+               listing += '\n';
+             }
+             if (ec) {
+               (void)co_await context.output.WriteAsync(ec.message() + '\n');
+               co_return 1;
+             }
+             co_return (co_await context.output.WriteAsync(std::move(listing))).Succeeded() ? 0 : 1;
+           }},
+          {.name = "echo", .help = "Print arguments",
+           .handler = [](TerminalCommandContext context) -> Task<int> {
+             std::string line;
+             for (const auto& argument : context.arguments) {
+               if (!line.empty()) line += ' ';
+               line += argument;
+             }
+             co_return (co_await context.output.WriteAsync(line + '\n')).Succeeded() ? 0 : 1;
+           }},
+      },
+  });
+}
+
+std::string StatusText(const TerminalSnapshot& snapshot, Labels labels) {
+  if (snapshot.error) return snapshot.error->message;
+  if (snapshot.active_command) {
+    return snapshot.active_command->cancelling
+        ? labels("Stopping", "正在停止")
+        : std::string(labels("Running ", "运行中 ")) + snapshot.active_command->name;
   }
+  switch (snapshot.status) {
+  case TerminalStatus::Open: return labels("Ready", "就绪");
+  case TerminalStatus::Closing: return labels("Closing", "正在关闭");
+  case TerminalStatus::Closed: return labels("Closed", "已关闭");
+  case TerminalStatus::Failed: return labels("Failed", "失败");
+  case TerminalStatus::Exited:
+    if (snapshot.exit && snapshot.exit->code) {
+      return std::string(labels("Exited (", "已退出 (")) + std::to_string(*snapshot.exit->code) + ")";
+    }
+    return labels("Disconnected", "已断开");
+  }
+  return {};
 }
 
 View ActiveTerminalView(ProjectContext project) {
   const auto& theme = UseTheme();
   const Labels labels{UseEnvironment<Locale>().LanguageTag().starts_with("zh")};
   const auto tasks = UseTaskScope();
-  const auto scroll = UseScrollController();
-  const auto session = UseState(std::make_shared<TerminalSession>()).Get();
-  const auto snapshot_state = UseState(TerminalSnapshot{});
-  const auto command_input = UseState(TextEditingValue{});
+  const auto app_tasks = UseApplicationTaskScope();
+  const auto focus = UseViewHandle();
+  const auto state = UseState(PanelState{});
+  const auto cwd = ResolveWorkingDirectory(project);
 
-  const auto start_session = [session, snapshot_state, scroll, tasks, project, labels] {
-    const std::string cwd = ProjectWorkingDirectory(project);
-    if (!session->Start(cwd)) {
-      session->AppendSystemLine(labels("Failed to start shell session.", "无法启动终端进程。"));
-      snapshot_state = session->Snapshot();
-      return;
+  const auto close_existing = [state, app_tasks] {
+    if (const auto current = state->session) {
+      app_tasks.Launch([current]() -> Task<void> { (void)co_await current->CloseAsync(); });
     }
-    const auto initial = session->Snapshot();
-    snapshot_state = initial;
-    tasks.Launch(PollTerminalOutput(session, snapshot_state, scroll));
   };
 
-  Lifecycle(start_session, project.id);
-
-  const auto run_command = [session, snapshot_state, command_input, start_session] {
-    const std::string cmd = command_input.Get().text;
-    if (cmd.empty()) return;
-    if (!session->Snapshot().running) {
-      start_session();
-    }
-    session->WriteCommand(cmd);
-    command_input = TextEditingValue{};
-    snapshot_state = session->Snapshot();
+  const auto start_session = [state, tasks, app_tasks, focus, cwd, close_existing] {
+    close_existing();
+    state = PanelState{.session = std::nullopt, .error = {}, .loading = true};
+    tasks.Launch([state, app_tasks, focus, cwd]() -> Task<void> {
+      auto shell = DefaultShellOptions(cwd);
+      auto result = shell
+          ? co_await OpenShellAsync(std::move(*shell))
+          : OpenFallbackCommands(cwd);
+      if (result.Succeeded()) {
+        state = PanelState{.session = std::move(result).Value(), .error = {}, .loading = false};
+        focus.RequestFocus();
+      } else {
+        state = PanelState{.session = std::nullopt, .error = std::move(result).Error().message, .loading = false};
+      }
+    });
   };
 
-  const auto snap = snapshot_state.Get();
-  const std::string cwd_display = snap.working_directory.empty()
-      ? (project.name.empty() ? labels("Default shell", "默认终端") : project.name)
-      : snap.working_directory;
-  const std::string status_text = snap.running
-      ? labels("Running", "运行中")
-      : (labels("Exited (", "已退出 (") + std::to_string(snap.exit_code) + ")");
+  Lifecycle([start_session, close_existing] {
+    start_session();
+    return [close_existing] { close_existing(); };
+  }, project.id);
 
-  auto toolbar = Flow{
-      Button(labels("Clear", "清空")).OnClick([session, snapshot_state] {
-        session->ClearOutput();
-        snapshot_state = session->Snapshot();
-      }),
-      Button(labels("Ctrl+C", "中断")).OnClick([session, labels] {
-        if (!session->Interrupt()) {
-          session->AppendSystemLine(labels("^C (no active process)", "^C（无运行中进程）"));
-        }
-      }).With(Enabled(snap.running)),
-      Button(labels("Restart", "重启")).OnClick(start_session),
-  }.With(Spacing(6.0F));
+  const auto current = state.Get();
+  const bool is_open = current.session && current.session->Snapshot().status == TerminalStatus::Open;
 
-  auto header = Column{
-      std::move(toolbar),
-      Row{
-          Text(cwd_display, TextRole::Label).LineLimit(1).Overflow(TextOverflow::Ellipsis)
-              .With(Grow(), Foreground(theme.colors.on_surface_variant), Tooltip(cwd_display)),
-          Text(status_text, TextRole::Label)
-              .With(Foreground(snap.running ? theme.colors.primary : theme.colors.error)),
-      }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)),
-  }.With(Padding(8.0F), Spacing(6.0F), CrossAlign(CrossAxisAlignment::Stretch));
+  auto toolbar = Row{
+      Button(labels("Ctrl+C", "中断")).OnClick([current] {
+        if (current.session) (void)current.session->Interrupt();
+      }).With(Enabled(is_open)),
+      Button(labels("Restart", "重启")).OnClick(start_session).With(Enabled(!current.loading)),
+  }.With(Padding(EdgeInsets::Symmetric(8.0F, 6.0F)), Spacing(6.0F), CrossAlign(CrossAxisAlignment::Center));
 
-  const std::string output_text = snap.output.empty()
-      ? std::string(labels("Type a command below and press Enter.", "在下方输入命令并按回车执行。"))
-      : snap.output;
-
-  auto output_view = ScrollView(
-      Text(output_text)
-          .Style(TextStyle{Font::Monospace(12.5F),
-                           snap.output.empty() ? theme.colors.on_surface_variant : theme.colors.on_surface})
-          .With(Padding(8.0F))
-  ).Controller(scroll).With(Grow(), ScrollBar(), Background(theme.colors.surface));
-
-  auto input_bar = Row{
-      TextField(command_input)
-          .Placeholder(labels("Enter command...", "输入命令..."))
-          .OnChanged([command_input](const TextEditingValue& value) mutable { command_input = value; })
-          .OnSubmitted(run_command)
-          .With(Grow()),
-      Button(labels("Run", "运行")).OnClick(run_command),
-  }.With(Padding(8.0F), Spacing(6.0F), CrossAlign(CrossAxisAlignment::Center));
+  View body;
+  View status_bar;
+  if (current.session) {
+    const auto snapshot = current.session->Snapshot();
+    const auto size_label = std::to_string(snapshot.size.columns) + " \xC3\x97 " + std::to_string(snapshot.size.rows);
+    body = Terminal(*current.session).With(Grow(), focus, Semantics{.identifier = "freeide-terminal"});
+    status_bar = Row{
+        Text(StatusText(snapshot, labels))
+            .Style({Font::System(12.0F), snapshot.error ? theme.colors.error : theme.colors.on_surface_variant})
+            .LineLimit(1).Overflow(TextOverflow::Ellipsis).With(Grow()),
+        Text(size_label).Style({Font::Monospace(12.0F), theme.colors.on_surface_variant}),
+    }.With(Padding(EdgeInsets::Symmetric(8.0F, 4.0F)), Spacing(8.0F), Background(theme.colors.surface_container));
+  } else if (current.loading) {
+    body = Column{ProgressBar()}.With(Grow(), Padding(12.0F));
+  } else if (!current.error.empty()) {
+    body = Text(current.error).With(Grow(), Padding(12.0F), Foreground(theme.colors.error));
+  } else {
+    body = Text(labels("Terminal is idle.", "终端未启动。"))
+        .With(Grow(), Padding(12.0F), Foreground(theme.colors.on_surface_variant));
+  }
 
   return Column{
-      std::move(header),
+      std::move(toolbar),
       Divider(),
-      std::move(output_view),
-      Divider(),
-      std::move(input_bar),
+      std::move(body),
+      std::move(status_bar),
   }.With(Grow(), CrossAlign(CrossAxisAlignment::Stretch), ClipChildren());
 }
 

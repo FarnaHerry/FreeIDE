@@ -1,13 +1,13 @@
 # FreeIDE Terminal Plugin
 
-In-process side-panel terminal plugin (`freeide.terminal`) for FreeIDE, implementing the `freeide.side-panels` extension point and reading `ProjectContext` from the workbench environment.
+In-process side-panel terminal plugin (`freeide.terminal`) built with [Lib-Terminal](https://github.com/HuxerUI/Lib-Terminal) (`HuxerUI::Terminal`) for FreeIDE's `freeide.side-panels` extension point.
 
 ## Features
 
-- Opens a persistent shell session in the active project's local directory (or the user's home directory when no local project is open).
-- Streams stdout/stderr output asynchronously and strips ANSI/VT escape sequences for clean display.
-- Provides toolbar actions to **Clear**, send **Ctrl+C** (interrupt), and **Restart** the shell session.
-- Supports English and Simplified Chinese UI labels following the FreeIDE locale.
+- Embeds `huxerui::terminal::Terminal(...)` (backed by `libvterm` and `utf8proc`) in the right workbench rail.
+- Opens a local PTY shell (`OpenShellAsync`) in the active `ProjectContext` directory on Windows (ConPTY), Linux, and macOS.
+- Falls back to `CreateCommandSession` with built-in workspace commands (`pwd`, `ls`, `echo`, `help`, `clear`) on platforms without local PTY support (such as Android).
+- Provides toolbar actions for **Ctrl+C** (`Interrupt()`) and **Restart**, plus a live terminal grid status bar.
 
 ## Build
 
@@ -22,13 +22,4 @@ python3 /path/to/FreeIDE-plugin-sdk/pack_fpk.py \
   build-terminal/packages/freeide-terminal/CONFIG freeide-terminal.fpk
 ```
 
-## Tests
-
-To run the terminal session backend tests without the full plugin SDK:
-
-```sh
-cmake -S examples/preview/plugins/terminal -B build-terminal-tests \
-  -DFREEIDE_TERMINAL_PLUGIN=OFF -DFREEIDE_TERMINAL_TESTS=ON
-cmake --build build-terminal-tests
-ctest --test-dir build-terminal-tests --output-on-failure
-```
+The build pins `HuxerUI/Lib-Terminal` `v0.1.0` (`2ec7d8e04df3abfd6549603da0dd2c8cdc3d9843`). For offline builds, pass `-DFETCHCONTENT_SOURCE_DIR_HUXERUI_TERMINAL=/path/to/Lib-Terminal`.
