@@ -5036,26 +5036,40 @@ View SidePanelRail(WorkbenchActions actions, std::vector<SidePanelInfo> panels, 
   }
   for (const auto& panel : panels) {
     const bool selected = panel.id == active;
-    buttons.Add(button(SidePanelIcon(panel.icon), panel.title, "side-panel-" + panel.id, selected,
-        [actions, side, id = panel.id, selected] {
-          const auto workspace = actions.workspace;
-          if (side == SidePanelSide::Left) {
-            workspace->left_panel = selected ? std::string{} : id;
-            actions.sidebar_open = !selected;
-            workspace->prefer_right_panel = false;
-          } else if (side == SidePanelSide::Right) {
-            workspace->right_panel = selected ? std::string{} : id;
-            workspace->prefer_right_panel = !selected;
-          } else {
-            workspace->bottom_panel = selected ? std::string{} : id;
-          }
-          actions.folio->Persist(*workspace);
-        }).Key(panel.id));
+    auto activate = [actions, side, id = panel.id, selected] {
+      const auto workspace = actions.workspace;
+      if (side == SidePanelSide::Left) {
+        workspace->left_panel = selected ? std::string{} : id;
+        actions.sidebar_open = !selected;
+        workspace->prefer_right_panel = false;
+      } else if (side == SidePanelSide::Right) {
+        workspace->right_panel = selected ? std::string{} : id;
+        workspace->prefer_right_panel = !selected;
+      } else {
+        workspace->bottom_panel = selected ? std::string{} : id;
+      }
+      actions.folio->Persist(*workspace);
+    };
+    if (side == SidePanelSide::Bottom) {
+      buttons.Add(Row{
+          Image(SidePanelIcon(panel.icon)).With(Frame{.width = 16.0F, .height = 16.0F}),
+          Text(panel.title, TextRole::Label),
+      }.With(Padding(EdgeInsets::Symmetric(10.0F, 6.0F)), Spacing(6.0F), CrossAlign(CrossAxisAlignment::Center),
+             CornerRadius(theme.shapes.small),
+             Background(selected ? theme.colors.primary_container : Color::Transparent()),
+             Focusable{}, theme.interactions.indication, PointerCursor(PointerCursorKind::Hand),
+             Semantics{.role = SemanticRole::Button, .identifier = "side-panel-" + panel.id,
+                       .label = panel.title, .selected = selected, .expanded = selected})
+          .OnClick(std::move(activate)).Key(panel.id));
+    } else {
+      buttons.Add(button(SidePanelIcon(panel.icon), panel.title, "side-panel-" + panel.id, selected,
+                         std::move(activate)).Key(panel.id));
+    }
   }
   if (side == SidePanelSide::Bottom) {
-    return ScrollView(Row{std::move(buttons)}.With(Padding(EdgeInsets::Symmetric(6.0F, 2.0F)), Spacing(4.0F)))
+    return ScrollView(Row{std::move(buttons)}.With(Padding(EdgeInsets::Symmetric(6.0F, 4.0F)), Spacing(4.0F)))
         .ScrollAxis(Axis::Horizontal)
-        .With(Frame{.height = 40.0F}, Background(theme.colors.surface_container), ScrollBar(),
+        .With(Frame{.height = 38.0F}, Background(theme.colors.surface_container), ScrollBar(),
               Semantics{.identifier = "side-panel-rail-bottom"});
   }
   return ScrollView(Column{std::move(buttons)}.With(Padding(2.0F), Spacing(4.0F)))
