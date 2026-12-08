@@ -2601,7 +2601,9 @@ void PluginInstallLog(const State<PluginInstallStatus>& status, PluginInstallPha
 
 Task<void> InstallPluginArchive(std::shared_ptr<FilePlugins> plugins, std::shared_ptr<const fpk::Archive> archive,
                                File temporary, TaskScope tasks, State<PluginInstallStatus> status,
-                               std::shared_ptr<Resources> resources) {
+                               std::shared_ptr<Resources> resources, std::string plugin_id = {},
+                               std::shared_ptr<Workspace> workspace = nullptr,
+                               std::function<void()> persist = {}) {
   const auto text = [&](StringVariant label) { return resources->GetString(label); };
   using Phase = PluginInstallPhase;
   plugins->startup_error.clear();
@@ -2634,6 +2636,17 @@ Task<void> InstallPluginArchive(std::shared_ptr<FilePlugins> plugins, std::share
     }, path);
     PluginInstallLog(status, Phase::Installing, 1.0F, text(l10n::plugins_installing));
     co_await plugins->Install(path, info.digest);
+    if (workspace && !plugin_id.empty()) {
+      const std::string prefix = plugin_id + ':';
+      for (const auto& panel : plugins->SidePanels()) {
+        if (panel.id.starts_with(prefix) && panel.side == freeide::plugins::SidePanelSide::Bottom &&
+            workspace->bottom_panel.Get().empty()) {
+          workspace->bottom_panel = panel.id;
+          if (persist) persist();
+          break;
+        }
+      }
+    }
     PluginInstallLog(status, Phase::Installed, 1.0F, text(l10n::plugins_installed));
   } catch (const std::exception& error) {
     PluginInstallLog(status, Phase::Failed, 0.0F, text(l10n::plugins_install_failed) + "\n" + error.what());
@@ -2667,14 +2680,17 @@ void WorkbenchActions::PickPlugin() const {
       auto input = std::make_shared<const fpk::Archive>(fpk::Archive::Read(std::move(data)));
       return std::pair{input, ReadPluginPreview(*input, std::move(name))};
     }, std::move(bytes), std::move(filename));
-    const auto install = [self, plugins, archive, filename = preview.filename,
+    const auto install = [self, plugins, archive, filename = preview.filename, plugin_id = preview.id,
                           temporary = *self.folio->temporary_directory] {
       if (plugins->package_work.Get() != Work::Idle) return;
       plugins->package_work = Work::Installing;
       self.folio->plugin_install_status = PluginInstallStatus{.filename = filename};
       self.ShowPlugins();
+      auto persist = [folio = self.folio, workspace = self.workspace] {
+        if (folio && workspace) folio->Persist(*workspace);
+      };
       self.application_tasks.Launch(InstallPluginArchive(plugins, archive, temporary, self.application_tasks,
-          self.folio->plugin_install_status, self.resources));
+          self.folio->plugin_install_status, self.resources, plugin_id, self.workspace, std::move(persist)));
     };
     self.dialog.Show(PluginInstallConfirmation, std::move(preview),
                      std::function<void()>([self] { self.ShowPlugins(); }), std::function<void()>(install));
@@ -5058,8 +5074,8 @@ View SidePanelRail(WorkbenchActions actions, std::vector<SidePanelInfo> panels, 
              CornerRadius(theme.shapes.small),
              Background(selected ? theme.colors.primary_container : Color::Transparent()),
              Focusable{}, theme.interactions.indication, PointerCursor(PointerCursorKind::Hand),
-             Semantics{.role = SemanticRole::Button, .identifier = "side-panel-" + panel.id,
-                       .label = panel.title, .selected = selected, .expanded = selected})
+             Semantics{.role = SemanticRole::Button, .label = panel.title, .identifier = "side-panel-" + panel.id,
+                       .selected = selected, .expanded = selected})
           .OnClick(std::move(activate)).Key(panel.id));
     } else {
       buttons.Add(button(SidePanelIcon(panel.icon), panel.title, "side-panel-" + panel.id, selected,
@@ -5109,7 +5125,7 @@ View WorkbenchPanes(WorkbenchActions actions, bool desktop, ViewportClass viewpo
         content = PluginSidePanel(plugins, *it, ActiveProject(*actions.workspace), [actions, selected] {
           selected = std::string{};
           actions.folio->Persist(*actions.workspace);
-        }).Key(it->id);
+        }).Key(it->id + "#" + std::to_string(plugins->revision.Get()));
         return it->id;
       }
       return {};
