@@ -5010,8 +5010,10 @@ View PluginSidePanel(std::shared_ptr<FilePlugins> plugins, SidePanelInfo panel,
   const auto instance = mounted.Get();
   const auto body = instance ? View(Scope([instance] { return instance->content; }))
       : View(Text(error->empty() ? StringVariant(l10n::working) : StringVariant(error.Get())));
-  auto content = ProjectPanelBody(std::move(project),
-      ProvideEnvironment(freeide::plugins::SidePanelHost{std::make_shared<std::function<void()>>(close)}, body));
+  auto hosted_body = Column{ProvideEnvironment(
+      freeide::plugins::SidePanelHost{std::make_shared<std::function<void()>>(close)},
+      View(body).With(Grow()))}.With(Grow(), CrossAlign(CrossAxisAlignment::Stretch));
+  auto content = ProjectPanelBody(std::move(project), std::move(hosted_body));
   if (panel.side == SidePanelSide::Bottom) {
     return Column{std::move(content)}
         .With(Background(colors.surface_container_low), CrossAlign(CrossAxisAlignment::Stretch));
